@@ -1,0 +1,238 @@
+import lhapdf
+import numpy as np
+import time
+from math import*
+
+# Nạp dữ liệu cấu trúc hạt LHAPDF 
+ham = lhapdf.mkPDF("NNPDF31_lo_as_0118", 0)
+
+# THÔNG SỐ 
+so_chieu = 3
+so_khoang = 50
+so_diem = 200000  
+vong_lap = 10
+alpha = 1.5       
+burn_in = 5
+
+# THÔNG SỐ VẬT LÝ HẠT
+e = 0.302822      # Coupling
+#E = 6800   
+#E = 13500
+#E = 25000
+E = 50000       
+pT_cut = 10       # GeV
+eta_cut = 2.5
+dR_cut = 1.4
+
+id_list = np.array([-5, -4, -3, -2, -1, 1, 2, 3, 4, 5])
+charge = np.array([1/3, -2/3, 1/3, -2/3, 1/3, -1/3, 2/3, -1/3, 2/3, -1/3]) # Hệ số điện tích
+
+# HÀM TÍCH PHÂN VẬT LÝ
+def f_(x):
+    x1, x2, z = x  # Lấy 3 biến tích phân tương ứng trong khoảng [0, 1]
+    
+    # Ép biên an toàn tránh lỗi chia cho 0 hoặc log tại biên 0 và 1
+    if x1 <= 1e-7 or x2 <= 1e-7 or z <= 1e-7 or z >= 1.0 - 1e-7:
+        return 0.0, 0.0
+
+    s = 4 * x1 * x2 * E**2  # s_hat
+    
+    modp3 = E / 2 * (x1 + x2 + (x1 - x2) * (2 * z - 1))
+    pz3 = E / 2 * ((x1 + x2) * (2 * z - 1) + x1 - x2)
+    
+    val_log3 = (modp3 + pz3) / (modp3 - pz3) if (modp3 - pz3) != 0 else 0
+    if val_log3 <= 0: 
+        return 0.0, 0.0
+    eta3 = 1 / 2 * log(val_log3)
+
+    modp4 = E / 2 * (x1 + x2 - (x1 - x2) * (2 * z - 1))
+    pz4 = E / 2 * ((x1 - x2) - (x1 + x2) * (2 * z - 1))
+    
+    val_log4 = (modp4 + pz4) / (modp4 - pz4) if (modp4 - pz4) != 0 else 0
+    if val_log4 <= 0: 
+        return 0.0, 0.0
+    eta4 = 1 / 2 * log(val_log4)
+
+    pT = sqrt(s) / 2 * sqrt(1 - (2 * z - 1)**2) # pT
+
+    # ĐIỀU KIỆN CẮT 
+    if abs(eta3) >= eta_cut or abs(eta4) >= eta_cut or pT < pT_cut:
+        return 0.0, 0.0
+    
+    # Tính tổng các tích của các hàm PDF 
+    A = 0.0
+    q_scale = sqrt(s) / 2  # Thang năng lượng tương tác
+    for i in range(len(id_list)):
+        i1 = id_list[i]
+        i2 = -i1
+        pdf1 = ham.xfxQ(int(i1), x1, q_scale) / x1
+        pdf2 = ham.xfxQ(int(i2), x2, q_scale) / x2
+        A += pdf1 * pdf2 * (charge[i])**4
+
+    # Nhân thêm 2 để đổi biến dz -> d(2z-1) 
+    sigma = A / (128 * pi * x1 * x2 * E**2) * 2 / 3 * e**4 * (2 + 2 * (2 * z - 1)**2) / (1 - (2 * z - 1)**2)
+    
+    # Chuyển đơn vị sang (pb)
+    sigma_pb = sigma * 0.389379 * 10**9
+
+    return sigma_pb, 0.0
+
+# KHỞI TẠO LƯỚI ĐỒNG ĐỀU BAN ĐẦU CHO 3 CHIỀU
+luoi = [np.linspace(0, 1, so_khoang + 1) for _ in range(so_chieu)]
+
+# HÀM SINH ĐIỂM THEO TỪNG KHOẢNG LƯỚI THÍCH ỨNG
+def sinh_diem():
+    x = np.zeros(so_chieu)
+    idx = []
+
+    for d in range(so_chieu):
+        k = np.random.randint(so_khoang)
+        x_left = luoi[d][k]
+        x_right = luoi[d][k+1]
+
+        x[d] = x_left + np.random.rand() * (x_right - x_left)
+        idx.append(k)
+
+    return x, idx
+
+# VÒNG LẶP CHÍNH THUẬT TOÁN VEGAS
+start_time = time.time()
+
+tong_I = 0.0
+tong_trong_so = 0.0
+danh_sach_I = []
+danh_sach_sai_so = []
+for lap in range(vong_lap):
+    do_lon_f = [np.zeros(so_khoang) for _ in range(so_chieu)]
+
+    I_cong = 0.0
+    I_tru = 0.0
+    w2_cong = 0.0
+    w2_tru = 0.0
+
+    # LẤY MẪU MONTE CARLO CHO VÒNG LẶP HIỆN TẠI
+    for _ in range(so_diem):
+        x, idx = sinh_diem()
+        f_cong, f_tru = f_(x)
+
+        # Tính toán hàm mật độ xác suất p dựa trên độ rộng lưới hiện tại
+        p = 1.0
+        for d in range(so_chieu):
+            k = idx[d]
+            delta = luoi[d][k+1] - luoi[d][k]
+            p *= so_khoang * delta
+
+        w_cong = f_cong * p
+        w_tru = f_tru * p
+
+        I_cong += w_cong
+        I_tru += w_tru
+        w2_cong += w_cong**2
+        w2_tru += w_tru**2
+
+        w_2 = (w_cong + w_tru)**2
+        for d in range(so_chieu):
+            do_lon_f[d][idx[d]] += w_2
+
+    # KẾT QUẢ CỦA VÒNG LẶP NÀY
+    I_val = (I_cong - I_tru) / so_diem
+    mean_cong = I_cong / so_diem
+    mean_tru = I_tru / so_diem
+
+    var_cong = w2_cong / so_diem - mean_cong**2
+    var_tru = w2_tru / so_diem - mean_tru**2
+    var = (var_cong + var_tru) / (so_diem - 1)
+    sai_so = sqrt(max(var, 0.0))
+
+    print(f"\nVòng {lap+1}")
+    print(f"I = {I_val:.2f} [pb]")
+    print(f"Sai số vòng này = {sai_so:.2f} [pb]")
+    
+    # TÍNH TRUNG BÌNH CÓ TRỌNG SỐ TÍCH LŨY (VEGAS CUMULATIVE AVERAGE)
+    if sai_so > 0:
+        if lap >= burn_in:
+            # 1. Lưu lại kết quả I và sai số của vòng này vào mảng
+            danh_sach_I.append(I_val)
+            danh_sach_sai_so.append(sai_so)
+
+            wgt = 1.0 / sai_so**2
+            tong_trong_so += wgt
+            tong_I += I_val * wgt
+
+            I_tb = tong_I / tong_trong_so
+            sai_so_tb = sqrt(1.0 / tong_trong_so)
+
+            print(f"TIẾT DIỆN TÁN XẠ TÍCH LŨY (VEGAS) = {I_tb:.2f} [pb]")
+            print(f"SAI SỐ TÍCH LŨY = {sai_so_tb:.2f} [pb]")
+            # Đại lượng kiểm định chi^2/dof 
+            # Nếu ~1 (0.5 - 1.5): kết quả ổn
+            # Nếu >>1: thuật toán chưa đạt.
+            # Tính chi2 dựa trên mảng sạch (đã loại bỏ burn-in)
+            tong_chi2 = 0.0
+            for j in range(len(danh_sach_I)):
+                tong_chi2 += (danh_sach_I[j] - I_tb)**2 / (danh_sach_sai_so[j]**2)
+
+            dof = len(danh_sach_I) - 1 # Bậc tự do dựa trên số vòng tính toán chính thức
+
+            if dof > 0:
+                chi_chia_dof = tong_chi2 / dof
+                print(f"chi2/dof = {chi_chia_dof:.2f}")
+            else:
+                print("chi2/dof = N/A ")
+        
+    # THUẬT TOÁN REBINNING CẬP NHẬT LƯỚI CHO VÒNG SAU
+    for d in range(so_chieu):
+        fi = do_lon_f[d].copy()
+        if np.sum(fi) == 0:
+            continue
+
+        # Smoothing làm mịn lưới
+        smooth = np.zeros_like(fi)
+        smooth[0] = (7.0 * fi[0] + fi[1]) / 8.0
+        smooth[-1] = (fi[-2] + 7.0 * fi[-1]) / 8.0
+        smooth[1:-1] = (fi[:-2] + 6.0 * fi[1:-1] + fi[2:]) / 8.0
+        fi = smooth
+
+        tong_f = np.sum(fi)
+        if tong_f > 0:
+            fi = fi / tong_f
+
+        # Nén lưới sử dụng tham số alpha
+        fi_nen = np.zeros_like(fi)
+        for i in range(so_khoang):
+            if fi[i] > 0:
+                if abs(fi[i] - 1.0) < 1e-5:
+                    fi_nen[i] = 1.0
+                else:
+                    fi_nen[i] = ((1.0 - fi[i]) / np.log(1.0 / fi[i])) ** alpha
+            else:
+                fi_nen[i] = 0.0
+
+        fi = fi_nen
+        tong_f = np.sum(fi)
+
+        # Tạo biên lưới mới dựa trên nội suy phân bố trọng số tích lũy
+        luoi_moi = np.zeros(so_khoang + 1)
+        luoi_moi[0] = 0.0
+        luoi_moi[-1] = 1.0
+        khoang_cu = 0
+        p_tich_luy = 0.0
+
+        for k in range(1, so_khoang):
+            target = k * tong_f / so_khoang
+            while (khoang_cu < so_khoang - 1 and p_tich_luy + fi[khoang_cu] < target):
+                p_tich_luy += fi[khoang_cu] 
+                khoang_cu += 1
+
+            phan_du = target - p_tich_luy
+            delta = (luoi[d][khoang_cu + 1] - luoi[d][khoang_cu])
+
+            if fi[khoang_cu] > 0:
+                luoi_moi[k] = luoi[d][khoang_cu] + (phan_du * delta / fi[khoang_cu])
+            else:
+                luoi_moi[k] = luoi[d][khoang_cu]
+
+        luoi[d] = luoi_moi
+
+print(f"\nTổng thời gian tính toán thích ứng lưới = {time.time() - start_time:.2f} giây")
+print(f"\nNăng lượng = {E*2/1e3}" )
